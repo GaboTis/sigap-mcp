@@ -329,9 +329,12 @@ _RE_DPTO = _re_unidades.compile(r'\bD\s*([A-Z])\b|\bDPTO\.?\s*([A-Z0-9]{1,4})\b'
 def partir_direccion_unidad(calle):
     """Separa la dirección fiscal de una unidad en (torre, piso, depto).
 
-    En el padrón las unidades de torres se registran con la dirección fiscal
-    codificada: "<calle> T<torre> P<piso> D<depto>" (o M<manzana>). Devuelve
-    cadenas vacías cuando el dato no está codificado.
+    En el padrón las unidades de un edificio se registran con la dirección
+    fiscal codificada: "<calle> T<torre> P<piso> D<depto>" (o M<manzana>,
+    "MJE<edificio>" en barrios como C.G.T.). Devuelve cadenas vacías cuando el
+    dato no está codificado. Primero se prueba el formato con espacios
+    ("L.CAÑITAS T11 P1 DC") y, si no hay inmueble, el formato compacto
+    ("B°C.G.T. S4MJE7PBD25").
     """
     s = str(calle or '').upper()
     torre = piso = depto = ''
@@ -344,6 +347,12 @@ def partir_direccion_unidad(calle):
     m = _RE_DPTO.search(s)
     if m:
         depto = (m.group(1) or m.group(2) or '').upper()
+    if not torre:
+        tc, pc, dc = _partir_compacto(s)
+        if tc:
+            torre = tc
+            piso = piso or pc
+            depto = depto or dc
     return torre, piso, depto
 
 
@@ -391,7 +400,13 @@ def unidades_de_inmueble(nomenclatura, limit=80):
             unidades = [u for u in parsed if u['torre'] == torre]
         else:
             unidades = [u for u in parsed if u['torre']]
-        unidades.sort(key=lambda u: (u['torre'], u['piso'], u['depto']))
+        def _clave_piso(u):
+            p = str(u.get('piso') or '').upper()
+            if p in ('B', 'PB'):
+                return '0'
+            m = _re_unidades.search(r'(\d+)', p)
+            return m.group(1).zfill(3) if m else p
+        unidades.sort(key=lambda u: (u['torre'], _clave_piso(u), str(u.get('depto') or '').zfill(4)))
 
         tabla = _ultima_tabla_dwh(cur)
         if tabla and unidades:
@@ -419,3 +434,31 @@ def unidades_de_inmueble(nomenclatura, limit=80):
         }
     finally:
         conn.close()
+
+# ── parser compacto: inmuebles codificados sin espacios ─────────────────────
+# Barrios como C.G.T. usan "B°C.G.T. S4MJE7PBD25" = sector, MJE (edificio),
+# piso (PB/P1...) y depto. Se intenta después del parser con espacios.
+_RE_COMP_INMUEBLE = _re_unidades.compile(r'(?:MJE|MJ|EDIF(?:ICIO)?|MONOBLOCK|TORRE|T)(\d{1,4})', _re_unidades.I)
+_RE_COMP_PISO_DEPTO = _re_unidades.compile(r'(PB|P(\d{1,2}))(?:D(\d{1,3}|[A-Z]))?', _re_unidades.I)
+
+
+def _partir_compacto(calle):
+    """Parser para direcciones codificadas sin espacios (ej. S4MJE7PBD25)."""
+    c = _re_unidades.sub(r'[^A-Z0-9]', '', str(calle or '').upper())
+    m = _RE_COMP_INMUEBLE.search(c)
+    if not m:
+        return '', '', ''
+    bruto = m.group(0)
+    tipo = _re_unidades.sub(r'\d+$', '', bruto).upper()
+    num = int(m.group(1))
+    torre = ('MJE' if tipo.startswith(('MJE', 'MJ', 'EDIF')) else tipo[0]) + str(num)
+    piso = depto = ''
+    m2 = _RE_COMP_PISO_DEPTO.search(c[m.end():])
+    if m2:
+        piso = (m2.group(1) or '').upper()
+        if piso.startswith('P') and len(piso) > 2:
+            piso = piso[1:]
+        if piso == 'P':
+            piso = ''
+        depto = (m2.group(3) or '').upper()
+    return torre, piso, depto
