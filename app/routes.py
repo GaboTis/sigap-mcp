@@ -79,6 +79,20 @@ def api_deuda_contribuyente(codigo: str):
     return d
 
 
+@router.get('/api/contribuyentes/unidades', dependencies=[Depends(requiere_scope('contribuyentes.deuda'))])
+def api_unidades_contribuyente(nomenclatura: str, limit: int = Query(80, ge=1, le=200)):
+    """Unidades del mismo inmueble (torres y departamentos) de una nomenclatura.
+
+    En el padrón cada unidad es un contribuyente propio; las de un mismo
+    edificio comparten el prefijo de bloque de la nomenclatura y la torre de la
+    dirección fiscal. Sirve para elegir al contribuyente de un departamento a
+    partir de la parcela maestra del terreno.
+    """
+    u = contribuyentes.unidades_de_inmueble(nomenclatura, limit)
+    if u is None:
+        raise HTTPException(status_code=404, detail='Nomenclatura no encontrada en el padrón')
+    return u
+
 @router.get('/api/contribuyentes/buscar', dependencies=[Depends(requiere_scope('contribuyentes.buscar'))])
 def api_buscar_contribuyentes(q: str, limit: int = Query(10, ge=1, le=50)):
     return contribuyentes.buscar_contribuyentes(q, limit)

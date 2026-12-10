@@ -317,3 +317,105 @@ def resumen_deuda():
         'por_tipo': por_tipo,
         'fuente': tabla,
     }
+
+# ── Unidades de un inmueble (torres y departamentos) ────────────────────────
+import re as _re_unidades
+
+_RE_TORRE = _re_unidades.compile(r'\b([TM])\s*0?(\d{1,3})\b', _re_unidades.I)
+_RE_PISO = _re_unidades.compile(r'\bP\s*(B|\d{1,2})\b|\b(\d{1,2})\s*°?\s*P\b', _re_unidades.I)
+_RE_DPTO = _re_unidades.compile(r'\bD\s*([A-Z])\b|\bDPTO\.?\s*([A-Z0-9]{1,4})\b', _re_unidades.I)
+
+
+def partir_direccion_unidad(calle):
+    """Separa la dirección fiscal de una unidad en (torre, piso, depto).
+
+    En el padrón las unidades de torres se registran con la dirección fiscal
+    codificada: "<calle> T<torre> P<piso> D<depto>" (o M<manzana>). Devuelve
+    cadenas vacías cuando el dato no está codificado.
+    """
+    s = str(calle or '').upper()
+    torre = piso = depto = ''
+    m = _RE_TORRE.search(s)
+    if m:
+        torre = f'{m.group(1)}{int(m.group(2))}'
+    m = _RE_PISO.search(s)
+    if m:
+        piso = (m.group(1) or m.group(2) or '').upper()
+    m = _RE_DPTO.search(s)
+    if m:
+        depto = (m.group(1) or m.group(2) or '').upper()
+    return torre, piso, depto
+
+
+def unidades_de_inmueble(nomenclatura, limit=80):
+    """Unidades del mismo inmueble (torres y departamentos) de una nomenclatura.
+
+    Las unidades de un edificio comparten el prefijo de bloque de la
+    nomenclatura (10 caracteres) y se distinguen por la torre de la dirección
+    fiscal. Si la nomenclatura elegida es una unidad se devuelven las de su
+    torre; si es una parcela maestra (sin torre), se devuelven las unidades de
+    todas las torres del bloque para poder elegir al contribuyente.
+    """
+    codigo = str(nomenclatura or '').strip().upper()
+    if not codigo:
+        return None
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT TOP 1 NOMENCLA, RAZONSOCI, CALLEFISCAL FROM contribu c WITH (NOLOCK) "
+                    "WHERE c.NOMENCLA = ?", (codigo,))
+        fila = cur.fetchone()
+        if not fila:
+            solo_digitos = ''.join(ch for ch in codigo if ch.isdigit())
+            if solo_digitos:
+                cur.execute("SELECT TOP 1 NOMENCLA, RAZONSOCI, CALLEFISCAL FROM contribu c WITH (NOLOCK) "
+                            "WHERE c.NOMENCLACATAS = ?", (solo_digitos,))
+                fila = cur.fetchone()
+        if not fila:
+            return None
+        nomen = str(fila[0]).strip()
+        propio = str(fila[1] or '').strip()
+        calle = str(fila[2] or '').strip()
+        torre, piso, depto = partir_direccion_unidad(calle)
+
+        base = nomen[:10]
+        cur.execute("SELECT NOMENCLA, RAZONSOCI, CALLEFISCAL FROM contribu c WITH (NOLOCK) "
+                    "WHERE c.NOMENCLA LIKE ?", (base + '%',))
+        filas = cur.fetchall() or []
+        parsed = []
+        for n, razon, dirf in filas:
+            t, p, d = partir_direccion_unidad(dirf)
+            parsed.append({'nomenclatura': str(n).strip(), 'nombre': str(razon or '').strip(),
+                           'direccion': str(dirf or '').strip(), 'torre': t, 'piso': p, 'depto': d})
+        if torre:
+            unidades = [u for u in parsed if u['torre'] == torre]
+        else:
+            unidades = [u for u in parsed if u['torre']]
+        unidades.sort(key=lambda u: (u['torre'], u['piso'], u['depto']))
+
+        tabla = _ultima_tabla_dwh(cur)
+        if tabla and unidades:
+            noms = [u['nomenclatura'] for u in unidades[:200]]
+            marcas = ','.join('?' * len(noms))
+            cur.execute(f"""
+                SELECT Nomencla, TotalGral + ISNULL(InteresCertEjec, 0) AS deuda
+                FROM [{tabla}] WITH (NOLOCK)
+                WHERE Nomencla IN ({marcas})
+                  AND FechaActualizacion >= (SELECT MAX(CONVERT(date, FechaActualizacion)) FROM [{tabla}] WITH (NOLOCK))""",
+                        noms)
+            deudas = {str(r[0]).strip(): float(r[1] or 0) for r in (cur.fetchall() or [])}
+            for u in unidades:
+                u['deuda_total'] = round(deudas.get(u['nomenclatura'], 0.0), 2)
+
+        return {
+            'nomenclatura': nomen,
+            'nombre': propio,
+            'calle': calle,
+            'torre': torre,
+            'piso': piso,
+            'depto': depto,
+            'total': len(unidades),
+            'unidades': unidades[:limit],
+        }
+    finally:
+        conn.close()
