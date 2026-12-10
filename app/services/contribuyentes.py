@@ -42,7 +42,7 @@ def deuda_contribuyente(codigo):
             SELECT TOP 1 Nomencla, NombreRazonSocial, Domicilio, tipocontribuyente, Nombre_Barrio
             FROM [{tabla}] WITH (NOLOCK)
             WHERE Nomencla = ?
-            ORDER BY FechaActualizacion DESC""", (codigo,))
+            ORDER BY CONVERT(datetime, FechaActualizacion, 103) DESC""", (codigo,))
         r = cur.fetchone()
         if r:
             identidad = {'nomenclatura': str(r[0]), 'nombre': str(r[1] or ''),
@@ -356,14 +356,45 @@ def partir_direccion_unidad(calle):
     return torre, piso, depto
 
 
-def unidades_de_inmueble(nomenclatura, limit=80):
-    """Unidades del mismo inmueble (torres y departamentos) de una nomenclatura.
+# Estructura de la nomenclatura del padrón de Rawson:
+#   IM + SECCION(2) + PARCELA(6) + PISO(2) + DEPTO(2)   (12 dígitos)
+# La sección+parcela identifica el TERRENO; piso y depto, la partida dentro de él.
+_RE_NOMENCLA = _re_unidades.compile(r'^([A-Z]{2})(\d{2})(\d{6})(\d{2})(\d{2})$')
 
-    Las unidades de un edificio comparten el prefijo de bloque de la
-    nomenclatura (10 caracteres) y se distinguen por la torre de la dirección
-    fiscal. Si la nomenclatura elegida es una unidad se devuelven las de su
-    torre; si es una parcela maestra (sin torre), se devuelven las unidades de
-    todas las torres del bloque para poder elegir al contribuyente.
+
+def partes_nomenclatura(nomenclatura):
+    """Descompone la nomenclatura en tipo, sección, parcela, piso y depto.
+
+    Devuelve None si no tiene la estructura esperada.
+    """
+    m = _RE_NOMENCLA.match(str(nomenclatura or '').strip().upper())
+    if not m:
+        return None
+    return {'tipo': m.group(1), 'seccion': m.group(2), 'parcela': m.group(3),
+            'piso': m.group(4), 'depto': m.group(5)}
+
+
+def _neto_boleta_sql(alias='b'):
+    """Expresión SQL del importe neto de una boleta (sin descuentos, con recargos).
+
+    Sin paréntesis extra por CASE: el driver ODBC 17 falla al preparar la
+    variante con paréntesis anidados cuando lleva parámetros.
+    """
+    return (f"CASE WHEN {alias}.IMPORTE0>0 THEN {alias}.IMPORTE0-ISNULL({alias}.DESCTO0,0) ELSE 0 END"
+            f" + CASE WHEN ISNULL({alias}.IMPORTE1,0)>0 THEN {alias}.IMPORTE1 ELSE 0 END"
+            f" + CASE WHEN ISNULL({alias}.IMPORTE2,0)>0 THEN {alias}.IMPORTE2+ISNULL({alias}.RECARGO2,0) ELSE 0 END"
+            f" + CASE WHEN ISNULL({alias}.IMPORTE3,0)>0 THEN {alias}.IMPORTE3+ISNULL({alias}.RECARGO3,0) ELSE 0 END")
+
+
+def unidades_de_inmueble(nomenclatura, limit=120):
+    """Partidas del mismo terreno (sección + parcela) con sus contribuyentes.
+
+    La nomenclatura se compone de IM + sección(2) + parcela(6) + piso(2) +
+    depto(2): todas las partidas que comparten sección+parcela son el mismo
+    terreno (torres, edificios, lotes subdivididos). Cada partida trae su
+    piso/depto, el titular del padrón y la deuda oficial; además, los
+    contribuyentes que registra la cuenta (boletas agrupadas por DNI/CUIT,
+    porque una partida puede tener más de un responsable).
     """
     codigo = str(nomenclatura or '').strip().upper()
     if not codigo:
@@ -382,55 +413,82 @@ def unidades_de_inmueble(nomenclatura, limit=80):
                 fila = cur.fetchone()
         if not fila:
             return None
-        nomen = str(fila[0]).strip()
+        nomen = str(fila[0]).strip().upper()
         propio = str(fila[1] or '').strip()
         calle = str(fila[2] or '').strip()
-        torre, piso, depto = partir_direccion_unidad(calle)
-
+        partes = partes_nomenclatura(nomen)
         base = nomen[:10]
+
         cur.execute("SELECT NOMENCLA, RAZONSOCI, CALLEFISCAL FROM contribu c WITH (NOLOCK) "
                     "WHERE c.NOMENCLA LIKE ?", (base + '%',))
         filas = cur.fetchall() or []
-        parsed = []
+        partidas = []
         for n, razon, dirf in filas:
-            t, p, d = partir_direccion_unidad(dirf)
-            parsed.append({'nomenclatura': str(n).strip(), 'nombre': str(razon or '').strip(),
-                           'direccion': str(dirf or '').strip(), 'torre': t, 'piso': p, 'depto': d})
-        if torre:
-            unidades = [u for u in parsed if u['torre'] == torre]
-        else:
-            unidades = [u for u in parsed if u['torre']]
-        def _clave_piso(u):
-            p = str(u.get('piso') or '').upper()
-            if p in ('B', 'PB'):
-                return '0'
-            m = _re_unidades.search(r'(\d+)', p)
-            return m.group(1).zfill(3) if m else p
-        unidades.sort(key=lambda u: (u['torre'], _clave_piso(u), str(u.get('depto') or '').zfill(4)))
+            n = str(n or '').strip().upper()
+            p = partes_nomenclatura(n) or {}
+            t, _, _ = partir_direccion_unidad(dirf)
+            partidas.append({
+                'nomenclatura': n,
+                'nombre': str(razon or '').strip(),
+                'direccion': str(dirf or '').strip(),
+                'edificio': t,
+                'piso': (p.get('piso') or '').lstrip('0') or ('0' if p.get('piso') else ''),
+                'depto': (p.get('depto') or '').lstrip('0'),
+            })
+        # primero los que tienen edificio identificado, luego los de dirección desconocida
+        partidas.sort(key=lambda u: (0 if u['edificio'] else 1, u['edificio'] or '', int(u['piso'] or 0), u['depto'] or ''))
+        partidas = partidas[:limit]
 
-        tabla = _ultima_tabla_dwh(cur)
-        if tabla and unidades:
-            noms = [u['nomenclatura'] for u in unidades[:200]]
+        if partidas:
+            noms = [u['nomenclatura'] for u in partidas]
             marcas = ','.join('?' * len(noms))
+            tabla = _ultima_tabla_dwh(cur)
+            if tabla:
+                cur.execute(f"""
+                    SELECT Nomencla, TotalGral + ISNULL(InteresCertEjec, 0) AS deuda
+                    FROM [{tabla}] WITH (NOLOCK)
+                    WHERE Nomencla IN ({marcas})
+                      AND FechaActualizacion >= (SELECT MAX(CONVERT(date, FechaActualizacion)) FROM [{tabla}] WITH (NOLOCK))""",
+                            noms)
+                deudas = {str(r[0]).strip().upper(): float(r[1] or 0) for r in (cur.fetchall() or [])}
+            else:
+                deudas = {}
+            # contribuyentes por partida: cuentas separadas por DNI/CUIT en boletas
             cur.execute(f"""
-                SELECT Nomencla, TotalGral + ISNULL(InteresCertEjec, 0) AS deuda
-                FROM [{tabla}] WITH (NOLOCK)
-                WHERE Nomencla IN ({marcas})
-                  AND FechaActualizacion >= (SELECT MAX(CONVERT(date, FechaActualizacion)) FROM [{tabla}] WITH (NOLOCK))""",
-                        noms)
-            deudas = {str(r[0]).strip(): float(r[1] or 0) for r in (cur.fetchall() or [])}
-            for u in unidades:
+                SELECT b.NOMENCLA, b.DNIOCUIT, SUM({_neto_boleta_sql('b')}) AS bruto
+                FROM boletas b WITH (NOLOCK)
+                WHERE b.NOMENCLA IN ({marcas}) AND b.ANULA = 0 AND b.DNIOCUIT > 0
+                GROUP BY b.NOMENCLA, b.DNIOCUIT""", noms)
+            por_partida = {}
+            for n, dni, bruto in (cur.fetchall() or []):
+                por_partida.setdefault(str(n).strip().upper(), []).append(
+                    {'dni': str(int(dni)), 'boletas_netas': round(float(bruto or 0), 2)})
+            # nombres de los responsables
+            dnis = sorted({c['dni'] for lst in por_partida.values() for c in lst})
+            nombres = {}
+            if dnis:
+                marcas_dni = ','.join('?' * len(dnis))
+                cur.execute(f"SELECT DISTINCT DNIOCUIT, RAZONSOCI FROM contribu WITH (NOLOCK) "
+                            f"WHERE DNIOCUIT IN ({marcas_dni})", dnis)
+                for d, razon in (cur.fetchall() or []):
+                    nombres.setdefault(str(int(d)), str(razon or '').strip())
+            for u in partidas:
                 u['deuda_total'] = round(deudas.get(u['nomenclatura'], 0.0), 2)
+                contris = por_partida.get(u['nomenclatura'], [])
+                for c in contris:
+                    c['nombre'] = nombres.get(c['dni'], '')
+                u['contribuyentes'] = contris
 
         return {
             'nomenclatura': nomen,
             'nombre': propio,
             'calle': calle,
-            'torre': torre,
-            'piso': piso,
-            'depto': depto,
-            'total': len(unidades),
-            'unidades': unidades[:limit],
+            'seccion': (partes or {}).get('seccion'),
+            'parcela': (partes or {}).get('parcela'),
+            'piso': (partes or {}).get('piso'),
+            'depto': (partes or {}).get('depto'),
+            'total': len(partidas),
+            'unidades': partidas,
         }
     finally:
         conn.close()

@@ -203,7 +203,7 @@ def deuda_padron_nomencla(conn, codigo, tabla=None):
                    TotalGral, InteresCertEjec, TotalNominal, FechaActualizacion
             FROM [{tabla}] WITH (NOLOCK)
             WHERE Nomencla = ?
-            ORDER BY FechaActualizacion DESC
+            ORDER BY CONVERT(datetime, FechaActualizacion, 103) DESC
         """, (codigo,))
         d = cursor.fetchone()
         if not d:
@@ -246,9 +246,9 @@ def deuda_de_nomencla(conn, codigo, tipo=None, tabla=None, tipos_padron=None):
     """
     if _es_tipo_padron(tipo, conn, tipos_padron):
         reg = deuda_padron_nomencla(conn, codigo, tabla)
-        if reg and (reg['total'] > 0 or reg['boletas'] > 0
-                    or reg['certificados'] > 0 or reg['valores'] > 0
-                    or reg['planes_pago'] > 0):
+        # Con fila de padrón, esa es la verdad aunque la deuda sea 0 (cuenta al día).
+        # El cálculo interno es solo el último recurso cuando el padrón no tiene fila.
+        if reg is not None:
             return reg
     return deuda_interna_nomencla(conn, codigo)
 
