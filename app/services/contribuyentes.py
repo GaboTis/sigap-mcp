@@ -437,6 +437,7 @@ def unidades_de_inmueble(nomenclatura, limit=120):
             })
         # primero los que tienen edificio identificado, luego los de dirección desconocida
         partidas.sort(key=lambda u: (0 if u['edificio'] else 1, u['edificio'] or '', int(u['piso'] or 0), u['depto'] or ''))
+        total_partidas = len(partidas)
         partidas = partidas[:limit]
 
         if partidas:
@@ -487,7 +488,7 @@ def unidades_de_inmueble(nomenclatura, limit=120):
             'parcela': (partes or {}).get('parcela'),
             'piso': (partes or {}).get('piso'),
             'depto': (partes or {}).get('depto'),
-            'total': len(partidas),
+            'total': total_partidas,
             'unidades': partidas,
         }
     finally:
