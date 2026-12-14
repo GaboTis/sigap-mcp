@@ -79,6 +79,15 @@ def api_deuda_contribuyente(codigo: str):
     return d
 
 
+@router.get('/api/contribuyentes/direccion', dependencies=[Depends(requiere_scope('contribuyentes.deuda'))])
+def api_buscar_direccion(q: str, limit: int = Query(12, ge=1, le=50)):
+    """Busca parcelas por dirección: "Gral Mariano Acha Sur 3275, J5425 San Juan".
+
+    Toma la dirección del catastro (CALLE + NUMERO) y tolera abreviaturas,
+    direccionales, CP/ciudad y números inexistentes (devuelve los más cercanos).
+    """
+    return contribuyentes.buscar_direccion(q, limit)
+
 @router.get('/api/contribuyentes/unidades', dependencies=[Depends(requiere_scope('contribuyentes.deuda'))])
 def api_unidades_contribuyente(nomenclatura: str, limit: int = Query(80, ge=1, le=200)):
     """Unidades del mismo inmueble (torres y departamentos) de una nomenclatura.

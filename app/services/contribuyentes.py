@@ -521,3 +521,122 @@ def _partir_compacto(calle):
             piso = ''
         depto = (m2.group(3) or '').upper()
     return torre, piso, depto
+
+# ── Búsqueda por dirección (calle + número, con CP/ciudad) ──────────────────
+import unicodedata as _unicodedata
+
+_ABREV_CALLE = {
+    'GRAL': 'GENERAL', 'AV': 'AVENIDA', 'AVDA': 'AVENIDA', 'BO': 'BARRIO', 'B': 'BARRIO',
+    'DR': 'DOCTOR', 'DRA': 'DOCTORA', 'MONS': 'MONSENOR', 'ING': 'INGENIERO',
+    'PROF': 'PROFESOR', 'CNEL': 'CORONEL', 'TTE': 'TENIENTE', 'SGTO': 'SARGENTO',
+    'CBO': 'CABO', 'PJE': 'PASAJE', 'PJ': 'PASAJE', 'MTRO': 'MAESTRO', 'STA': 'SANTA',
+    'STO': 'SANTO', 'GOB': 'GOBERNADOR', 'INT': 'INTENDENTE', 'NAC': 'NACIONAL',
+    'PROV': 'PROVINCIAL', 'M': 'MONSEÑOR', 'SG': 'SARGENTO',
+}
+_GENERICAS_CALLE = {'SUR', 'NORTE', 'ESTE', 'OESTE', 'BIS', 'CALLE', 'AVENIDA', 'PASAJE',
+                    'DE', 'DEL', 'LA', 'LAS', 'LOS', 'EL', 'Y', 'E', 'AL', 'A'}
+
+
+def _sin_acentos(s):
+    s = _unicodedata.normalize('NFD', str(s or ''))
+    return ''.join(c for c in s if _unicodedata.category(c) != 'Mn')
+
+
+def _tokens_calle(nombre):
+    """Tokens normalizados de un nombre de calle (para comparar con tolerancia)."""
+    txt = _sin_acentos(nombre).upper().replace('.', ' ').replace('-', ' ')
+    toks = []
+    for t in txt.split():
+        t = _ABREV_CALLE.get(t, t)
+        if t and t not in _GENERICAS_CALLE:
+            toks.append(t)
+    return toks
+
+
+def buscar_direccion(q, limit=12):
+    """Busca parcelas por dirección: "<calle> <número>[, CP ciudad]".
+
+    La dirección del catastro está en la tabla `catastro` (CALLE + NUMERO +
+    NOMENCLATU). Se toleran abreviaturas (Gral↔General), direccionales
+    (Sur/Norte), acentos, el código postal/ciudad al final y palabras extra
+    (ej. "Gral Mariano Acha Sur" ↔ "GRAL ACHA"). Si el número exacto no
+    existe en el catastro, devuelve los números más cercanos de esa calle.
+    """
+    import re as _re
+    s = str(q or '').strip()
+    vacio = {'consulta': s, 'calle': '', 'numero': None, 'exacto': False, 'resultados': []}
+    if not s:
+        return vacio
+    # tramo principal: antes de la primera coma (el resto suele ser CP/ciudad)
+    principal = s.split(',')[0]
+    principal = _re.sub(r'\b[A-Za-z]{1,2}\d{4}\b', ' ', principal)          # J5425
+    principal = _re.sub(r'\b(?:CP|C\.?P\.?)\s*\d{4}\b', ' ', principal, flags=_re.I)
+    principal = principal.strip()
+    # número: el último número del tramo principal (solo si es la parte final de la dirección)
+    tokens = principal.split()
+    numero = None
+    calle_partes = tokens
+    if tokens and _re.fullmatch(r'\d{1,5}[A-Za-z]?', tokens[-1]):
+        numero = int(_re.match(r'\d{1,5}', tokens[-1]).group(0))
+        calle_partes = tokens[:-1]
+    calle_q = ' '.join(calle_partes)
+    toks_q = set(_tokens_calle(calle_q))
+    if not toks_q:
+        return vacio
+
+    conn = get_conn()
+    cur = conn.cursor()
+    try:
+        cur.execute("SELECT DISTINCT LTRIM(RTRIM(CALLE)) FROM catastro WITH (NOLOCK) "
+                    "WHERE CALLE IS NOT NULL AND LTRIM(RTRIM(CALLE)) <> ''")
+        calles = [str(r[0]) for r in (cur.fetchall() or [])]
+        mejor = None
+        for c in calles:
+            tc = set(_tokens_calle(c))
+            if not tc:
+                continue
+            inter = len(tc & toks_q)
+            if not inter:
+                continue
+            score = 2 * inter / (len(tc) + len(toks_q))    # Dice
+            if tc == toks_q:
+                score += 1.0
+            if mejor is None or score > mejor[0]:
+                mejor = (score, c)
+        if not mejor:
+            return vacio
+        calle = mejor[1]
+        cur.execute("SELECT CALLE, NUMERO, NOMENCLATU, NOMBRE FROM catastro WITH (NOLOCK) "
+                    "WHERE LTRIM(RTRIM(CALLE)) = ? ORDER BY NUMERO", (calle,))
+        filas = cur.fetchall() or []
+    finally:
+        conn.close()
+
+    def _num(v):
+        m = _re.match(r'\s*(\d{1,5})', str(v or ''))
+        return int(m.group(1)) if m else None
+
+    cands = []
+    for r in filas:
+        nomen = _re.sub(r'\s+', '', str(r[2] or '')).upper()
+        cands.append({'calle': str(r[0] or '').strip(), 'numero': str(r[1] or '').strip(),
+                      'nomenclatura': nomen, 'nombre': str(r[3] or '').strip(),
+                      'nc2': nomen if nomen[:2].isalpha() else 'IM' + nomen})
+    exacto = False
+    if numero is not None:
+        con_num = [c for c in cands if _num(c['numero']) is not None]
+        exacto = any(_num(c['numero']) == numero for c in con_num)
+        con_num.sort(key=lambda c: (abs(_num(c['numero']) - numero), _num(c['numero']), c['nombre']))
+        cands = con_num
+    else:
+        cands.sort(key=lambda c: (_num(c['numero']) is None, _num(c['numero']) or 0, c['nombre']))
+    vistos = set()
+    out = []
+    for c in cands:
+        if c['nomenclatura'] in vistos:
+            continue
+        vistos.add(c['nomenclatura'])
+        out.append(c)
+        if len(out) >= limit:
+            break
+    return {'consulta': s, 'calle': calle, 'numero': numero, 'exacto': exacto, 'resultados': out}
